@@ -26,25 +26,36 @@ if (-not (Test-Path -LiteralPath $ico)) {
     }
 }
 
-New-Item -ItemType Directory -Force -Path $distDir | Out-Null
-$csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-if (-not (Test-Path -LiteralPath $csc)) {
-    $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
-}
-if (-not (Test-Path -LiteralPath $csc)) {
-    throw "未找到系统自带的 .NET Framework C# 编译器 csc.exe。"
-}
+$stageDir = Join-Path $env:TEMP ('PulseOverlay-build-' + $PID)
+New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+$stageExe = Join-Path $stageDir 'PulseOverlay.exe'
 
-Write-Host "正在编译 PulseOverlay.exe ..."
-$refs = 'System.dll,System.Drawing.dll,System.Windows.Forms.dll'
-& $csc /nologo /target:winexe /platform:anycpu /optimize+ /utf8output `
-    /out:"$outExe" /win32icon:"$ico" /win32manifest:"$manifest" `
-    /reference:$refs "$src"
+try {
+    Write-Host "正在编译 PulseOverlay.exe ..."
+    $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    if (-not (Test-Path -LiteralPath $csc)) {
+        $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+    }
+    if (-not (Test-Path -LiteralPath $csc)) {
+        throw "未找到系统自带的 .NET Framework C# 编译器 csc.exe。"
+    }
 
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $outExe)) {
-    throw "编译失败，csc 退出码：$LASTEXITCODE"
+    $refs = 'System.dll,System.Drawing.dll,System.Windows.Forms.dll'
+    & $csc /nologo /target:winexe /platform:anycpu /optimize+ /utf8output /codepage:65001 `
+        /out:"$stageExe" /win32icon:"$ico" /win32manifest:"$manifest" `
+        /reference:$refs "$src"
+
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stageExe)) {
+        throw "编译失败，csc 退出码：$LASTEXITCODE"
+    }
+
+    New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+    Copy-Item -LiteralPath $stageExe -Destination $outExe -Force
+    Write-Host "编译成功：$outExe" -ForegroundColor Green
 }
-Write-Host "编译成功：$outExe" -ForegroundColor Green
+finally {
+    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 if ($Startup -and -not $Install) {
     Write-Host "提示：-Startup 需配合 -Install 使用，本次仅编译不写入开机启动项。" -ForegroundColor Yellow
@@ -55,11 +66,15 @@ if ($Install) {
     New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 
     Get-Process -Name 'PulseOverlay' -ErrorAction SilentlyContinue | Stop-Process -Force
-    Start-Sleep -Milliseconds 300
+    Start-Sleep -Milliseconds 400
 
     $destExe = Join-Path $installDir 'PulseOverlay.exe'
     Copy-Item -LiteralPath $outExe -Destination $destExe -Force
     Copy-Item -LiteralPath $ico -Destination (Join-Path $installDir 'Pulse.ico') -Force
+    $txtFile = Join-Path $here '使用说明.txt'
+    if (Test-Path -LiteralPath $txtFile) {
+        Copy-Item -LiteralPath $txtFile -Destination (Join-Path $installDir '使用说明.txt') -Force
+    }
 
     $wshell = New-Object -ComObject WScript.Shell
     $desktop = [Environment]::GetFolderPath('Desktop')
@@ -69,7 +84,7 @@ if ($Install) {
     $sc.WorkingDirectory = $installDir
     $sc.IconLocation = "$destExe,0"
     $sc.WindowStyle = 1
-    $sc.Description = '实时 CPU / 内存 / 屏幕帧率小窗（鼠标移上去点叉关闭）'
+    $sc.Description = 'Pulse 性能小窗：CPU / 内存 / GPU / 实时帧率 · 6 套主题'
     $sc.Save()
 
     Write-Host "已安装到：$installDir" -ForegroundColor Green

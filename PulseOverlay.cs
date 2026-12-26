@@ -1,10 +1,12 @@
-using System;
+﻿using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
@@ -76,7 +78,9 @@ namespace PulseOverlay
         public const int WM_NCHITTEST = 0x0084;
         public const int WM_LBUTTONDOWN = 0x0201;
         public const int WM_LBUTTONUP = 0x0202;
+        public const int WM_RBUTTONUP = 0x0205;
         public const int WM_MOUSEMOVE = 0x0200;
+        public const int WM_MOUSEWHEEL = 0x020A;
         public const int WM_CAPTURECHANGED = 0x0215;
         public const int WM_SETCURSOR = 0x0020;
         public const int WM_MOUSEACTIVATE = 0x0021;
@@ -109,6 +113,15 @@ namespace PulseOverlay
 
         [DllImport("user32.dll")]
         public static extern bool GetCursorPos(out POINT lpPoint);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
@@ -328,6 +341,249 @@ namespace PulseOverlay
         }
     }
 
+    /// <summary>
+    /// GPU utilization via Windows PDH English counter names (\GPU Engine(*)\Utilization Percentage).
+    /// - Language-neutral English paths work on Chinese and English Windows alike.
+    /// - Only physical hardware adapters (DXGI LUIDs with non-zero VRAM, non-software) are counted,
+    ///   filtering out virtual display adapters and Microsoft Basic Render Driver instances.
+    /// - Per-GPU per-engine-type sums are capped to 100 and maxed (Task Manager style).
+    /// - Runs on a background BelowNormal thread so a slow counter can never freeze the overlay UI.
+    /// </summary>
+    internal sealed class GpuUsageSampler : IDisposable
+    {
+        [DllImport("d3d11.dll")]
+        private static extern int D3D11CreateDevice(IntPtr pAdapter, int DriverType, IntPtr Software, uint Flags, IntPtr pFeatureLevels, uint FeatureLevels, uint SDKVersion, out IntPtr ppDevice, IntPtr pFeatureLevel, out IntPtr ppImmediateContext);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int QI_t(IntPtr p, ref Guid riid, out IntPtr ppv);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate uint Rel_t(IntPtr p);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int GetParent_t(IntPtr p, ref Guid riid, out IntPtr ppv);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int GetAdapter_t(IntPtr p, out IntPtr ppAdapter);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int EnumAdapters_t(IntPtr p, uint idx, out IntPtr ppAdapter);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int GetDesc_t(IntPtr p, IntPtr desc);
+
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+        private static extern int PdhOpenQueryW(string szDataSource, IntPtr dwUserData, out IntPtr phQuery);
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+        private static extern int PdhAddEnglishCounterW(IntPtr hQuery, string szFullCounterPath, IntPtr dwUserData, out IntPtr phCounter);
+        [DllImport("pdh.dll")]
+        private static extern int PdhCollectQueryData(IntPtr hQuery);
+        [DllImport("pdh.dll")]
+        private static extern int PdhGetFormattedCounterArrayW(IntPtr hCounter, uint dwFormat, ref uint lpdwBufferSize, out uint lpdwItemCount, IntPtr ItemBuffer);
+        [DllImport("pdh.dll")]
+        private static extern int PdhCloseQuery(IntPtr hQuery);
+
+        private const uint PDH_FMT_DOUBLE = 0x00000200;
+
+        private volatile bool _running = true;
+        private volatile int _gpu = -1; // -1 = unavailable
+        private Thread _thread;
+        private HashSet<string> _hwLuids;
+
+        public int Utilization { get { return _gpu; } }
+        public bool Available { get { return _gpu >= 0; } }
+
+        public GpuUsageSampler()
+        {
+            // Keep main/UI thread snappy: detect physical GPU LUIDs on the worker thread too.
+            _hwLuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            _thread = new Thread(Worker);
+            _thread.IsBackground = true;
+            _thread.Name = "PulseGPU";
+            // Use Normal priority: PDH perflib enumeration uses internal worker locks that
+            // suffer priority inversion if called from a BelowNormal thread.
+            _thread.Priority = ThreadPriority.Normal;
+            _thread.Start();
+        }
+
+        private static IntPtr VtableEntry(IntPtr obj, int slot)
+        {
+            return Marshal.ReadIntPtr(Marshal.ReadIntPtr(obj), slot * IntPtr.Size);
+        }
+
+        private static T GetDelegate<T>(IntPtr obj, int slot) where T : class
+        {
+            return (T)(object)Marshal.GetDelegateForFunctionPointer(VtableEntry(obj, slot), typeof(T));
+        }
+
+        private static void SafeRelease(IntPtr obj)
+        {
+            if (obj != IntPtr.Zero)
+            {
+                try { GetDelegate<Rel_t>(obj, 2)(obj); } catch { }
+            }
+        }
+
+        private static HashSet<string> DetectHardwareGpuLuids()
+        {
+            HashSet<string> set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            IntPtr dev = IntPtr.Zero, ctx = IntPtr.Zero, dxgiDev = IntPtr.Zero, ad0 = IntPtr.Zero, fac = IntPtr.Zero;
+            try
+            {
+                // D3D_DRIVER_TYPE_HARDWARE = 1, D3D11_SDK_VERSION = 7
+                int hr = D3D11CreateDevice(IntPtr.Zero, 1, IntPtr.Zero, 0, IntPtr.Zero, 0, 7, out dev, IntPtr.Zero, out ctx);
+                if (hr < 0 || dev == IntPtr.Zero) return set;
+                Guid iidDxgiDev = new Guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
+                Guid iidFac = new Guid("7b7166ec-21c7-44ae-b21a-c9ae321ae369");
+                if (GetDelegate<QI_t>(dev, 0)(dev, ref iidDxgiDev, out dxgiDev) < 0 || dxgiDev == IntPtr.Zero) return set;
+                // IDXGIDevice::GetAdapter = slot 7, IDXGIObject::GetParent = slot 6
+                if (GetDelegate<GetAdapter_t>(dxgiDev, 7)(dxgiDev, out ad0) < 0 || ad0 == IntPtr.Zero) return set;
+                if (GetDelegate<GetParent_t>(ad0, 6)(ad0, ref iidFac, out fac) < 0 || fac == IntPtr.Zero) return set;
+
+                // DXGI_ADAPTER_DESC offsets (Description[128] + 4xUINT = 272):
+                // SIZE_T*3 (24 on x64, 12 on x86), LUID (LowPart uint, HighPart uint), Flags (uint)
+                int vramOff = 272;
+                int luidOff = vramOff + 3 * IntPtr.Size; // 296 on x64, 284 on x86
+                if (luidOff + 12 > 320) return set;
+
+                for (uint i = 0; i < 32; i++)
+                {
+                    IntPtr ad;
+                    int ehr = GetDelegate<EnumAdapters_t>(fac, 7)(fac, i, out ad);
+                    if (ehr < 0 || ad == IntPtr.Zero) break;
+                    IntPtr buf = Marshal.AllocHGlobal(320);
+                    try
+                    {
+                        for (int b = 0; b < 320; b++) Marshal.WriteByte(buf, b, 0);
+                        if (GetDelegate<GetDesc_t>(ad, 8)(ad, buf) >= 0)
+                        {
+                            ulong vram = IntPtr.Size == 8
+                                ? (ulong)Marshal.ReadInt64(buf, vramOff)
+                                : (uint)Marshal.ReadInt32(buf, vramOff);
+                            uint low = (uint)Marshal.ReadInt32(buf, luidOff);
+                            uint high = (uint)Marshal.ReadInt32(buf, luidOff + 4);
+                            uint flags = (uint)Marshal.ReadInt32(buf, luidOff + 8);
+                            // Exclude software flag and 0-VRAM adapters (e.g. Microsoft Basic Render Driver)
+                            if ((flags & 2) == 0 && vram > 0)
+                            {
+                                set.Add(high.ToString("X8") + "_" + low.ToString("X8"));
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(buf);
+                        SafeRelease(ad);
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                SafeRelease(fac);
+                SafeRelease(ad0);
+                SafeRelease(dxgiDev);
+                SafeRelease(ctx);
+                SafeRelease(dev);
+            }
+            return set;
+        }
+
+        private void Worker()
+        {
+            try { _hwLuids = DetectHardwareGpuLuids(); } catch { _hwLuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase); }
+            IntPtr q = IntPtr.Zero;
+            try
+            {
+                if (PdhOpenQueryW(null, IntPtr.Zero, out q) != 0 || q == IntPtr.Zero) return;
+                IntPtr counter;
+                if (PdhAddEnglishCounterW(q, @"\GPU Engine(*)\Utilization Percentage", IntPtr.Zero, out counter) != 0 || counter == IntPtr.Zero)
+                    return;
+
+                PdhCollectQueryData(q);
+                while (_running)
+                {
+                    Thread.Sleep(850);
+                    if (!_running) break;
+                    if (PdhCollectQueryData(q) != 0) continue;
+                    int val = ComputeGpuPercent(counter);
+                    if (val >= 0) _gpu = val;
+                }
+            }
+            catch { }
+            finally
+            {
+                if (q != IntPtr.Zero)
+                {
+                    try { PdhCloseQuery(q); } catch { }
+                }
+            }
+        }
+
+        private int ComputeGpuPercent(IntPtr counter)
+        {
+            uint bufSize = 0, count = 0;
+            PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, ref bufSize, out count, IntPtr.Zero);
+            if (bufSize == 0) return -1;
+
+            IntPtr buf = Marshal.AllocHGlobal((int)bufSize);
+            try
+            {
+                int r = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, ref bufSize, out count, buf);
+                if (r != 0 || count == 0) return -1;
+
+                // PDH_FMT_COUNTERVALUE_ITEM_W layout (Pack=8):
+                // offset 0: LPWSTR szName (IntPtr)
+                // FmtValue aligned to 8 -> CStatus (uint) at offset 8, doubleValue at offset 16; stride 24 on x64/x86.
+                int stride = 24;
+                long baseAddr = buf.ToInt64();
+
+                Dictionary<string, double> engineSums = new Dictionary<string, double>();
+                for (int i = 0; i < (int)count; i++)
+                {
+                    IntPtr itemPtr = new IntPtr(baseAddr + i * stride);
+                    IntPtr namePtr = Marshal.ReadIntPtr(itemPtr, 0);
+                    if (namePtr == IntPtr.Zero) continue;
+                    string name = Marshal.PtrToStringUni(namePtr);
+                    if (string.IsNullOrEmpty(name)) continue;
+                    uint status = (uint)Marshal.ReadInt32(itemPtr, 8);
+                    if (status != 0) continue;
+                    double val = BitConverter.Int64BitsToDouble(Marshal.ReadInt64(itemPtr, 16));
+                    if (val <= 0) continue;
+
+                    int lIdx = name.IndexOf("luid_", StringComparison.Ordinal);
+                    int physIdx = name.IndexOf("_phys_", StringComparison.Ordinal);
+                    int etIdx = name.LastIndexOf("_engtype_", StringComparison.Ordinal);
+                    if (lIdx < 0 || physIdx <= lIdx + 5 || etIdx < 0) continue;
+
+                    string luid = name.Substring(lIdx + 5, physIdx - (lIdx + 5)).Replace("0x", "").Replace("0X", "").ToUpperInvariant();
+                    if (_hwLuids.Count > 0)
+                    {
+                        if (!_hwLuids.Contains(luid)) continue;
+                    }
+
+                    string engineType = name.Substring(etIdx + 9);
+                    string key = luid + "|" + engineType;
+                    double prev;
+                    engineSums.TryGetValue(key, out prev);
+                    engineSums[key] = prev + val;
+                }
+
+                double best = 0;
+                foreach (KeyValuePair<string, double> kv in engineSums)
+                {
+                    double v = kv.Value;
+                    if (v > 100.0) v = 100.0;
+                    if (v > best) best = v;
+                }
+                return Math.Min(100, Math.Max(0, (int)Math.Round(best)));
+            }
+            catch { return -1; }
+            finally { Marshal.FreeHGlobal(buf); }
+        }
+
+        public void Dispose()
+        {
+            _running = false;
+            if (_thread != null) _thread.Join(1500);
+        }
+    }
+
     internal sealed class ScreenFpsMonitor : IDisposable
     {
         [DllImport("d3d11.dll")]
@@ -531,16 +787,343 @@ namespace PulseOverlay
         }
     }
 
+    internal sealed class ThemeStyle
+    {
+        public string Key;
+        public string Name;
+        public string SubName;
+
+        public Color BgTopRgb;
+        public Color BgBottomRgb;
+        public int BgAlphaIdle;
+        public int BgAlphaHover;
+
+        public Color BorderColor1;
+        public Color BorderColor2;
+        public bool HasBorderGradient;
+        public int BorderAlphaIdle;
+        public int BorderAlphaHover;
+
+        public Color[] Dots;
+        public Color[] Labels;
+        public Color ValueColor;
+        public Color UnitColor;
+
+        public Color DividerRgb;
+        public int DividerAlpha;
+        public int DotGlowAlpha;
+
+        public int CloseIdleFillAlpha;
+        public Color CloseIdleFillRgb;
+        public int CloseIdleBorderAlpha;
+        public Color CloseIdleBorderRgb;
+        public Color CloseIdleCrossRgb;
+
+        public static Color Rgb(int r, int g, int b) { return Color.FromArgb(255, r, g, b); }
+
+        public static ThemeStyle[] BuildAll()
+        {
+            List<ThemeStyle> list = new List<ThemeStyle>();
+
+            // 1. Obsidian (default)
+            ThemeStyle obsidian = new ThemeStyle();
+            obsidian.Key = "obsidian";
+            obsidian.Name = "曜石黑";
+            obsidian.SubName = "经典深色 · 默认";
+            obsidian.BgTopRgb = Rgb(29, 33, 46);
+            obsidian.BgBottomRgb = Rgb(15, 17, 25);
+            obsidian.BgAlphaIdle = 216; obsidian.BgAlphaHover = 234;
+            obsidian.BorderColor1 = Rgb(255, 255, 255); obsidian.BorderColor2 = Rgb(255, 255, 255);
+            obsidian.BorderAlphaIdle = 42; obsidian.BorderAlphaHover = 62;
+            obsidian.Dots = new Color[] { Rgb(94, 234, 212), Rgb(167, 139, 250), Rgb(251, 146, 60), Rgb(56, 189, 248) };
+            obsidian.Labels = (Color[])obsidian.Dots.Clone();
+            obsidian.ValueColor = Rgb(242, 245, 250);
+            obsidian.UnitColor = Rgb(156, 166, 186);
+            obsidian.DividerRgb = Rgb(255, 255, 255); obsidian.DividerAlpha = 34;
+            obsidian.DotGlowAlpha = 42;
+            obsidian.CloseIdleFillAlpha = 33; obsidian.CloseIdleFillRgb = Rgb(255, 255, 255);
+            obsidian.CloseIdleBorderAlpha = 61; obsidian.CloseIdleBorderRgb = Rgb(255, 255, 255);
+            obsidian.CloseIdleCrossRgb = Rgb(226, 232, 240);
+            list.Add(obsidian);
+
+            // 2. Glacier (light frosted glass)
+            ThemeStyle glacier = new ThemeStyle();
+            glacier.Key = "glacier";
+            glacier.Name = "冰川白";
+            glacier.SubName = "浅色磨砂玻璃";
+            glacier.BgTopRgb = Rgb(250, 252, 255);
+            glacier.BgBottomRgb = Rgb(231, 237, 246);
+            glacier.BgAlphaIdle = 228; glacier.BgAlphaHover = 245;
+            glacier.BorderColor1 = Rgb(100, 116, 139); glacier.BorderColor2 = Rgb(100, 116, 139);
+            glacier.BorderAlphaIdle = 52; glacier.BorderAlphaHover = 78;
+            glacier.Dots = new Color[] { Rgb(13, 148, 136), Rgb(124, 58, 237), Rgb(234, 88, 12), Rgb(2, 132, 199) };
+            glacier.Labels = (Color[])glacier.Dots.Clone();
+            glacier.ValueColor = Rgb(15, 23, 42);
+            glacier.UnitColor = Rgb(100, 116, 139);
+            glacier.DividerRgb = Rgb(100, 116, 139); glacier.DividerAlpha = 38;
+            glacier.DotGlowAlpha = 32;
+            glacier.CloseIdleFillAlpha = 16; glacier.CloseIdleFillRgb = Rgb(15, 23, 42);
+            glacier.CloseIdleBorderAlpha = 26; glacier.CloseIdleBorderRgb = Rgb(15, 23, 42);
+            glacier.CloseIdleCrossRgb = Rgb(71, 85, 105);
+            list.Add(glacier);
+
+            // 3. Aurora (emerald-teal aurora glass)
+            ThemeStyle aurora = new ThemeStyle();
+            aurora.Key = "aurora";
+            aurora.Name = "极光夜";
+            aurora.SubName = "墨绿极光玻璃";
+            aurora.BgTopRgb = Rgb(14, 40, 42);
+            aurora.BgBottomRgb = Rgb(7, 22, 28);
+            aurora.BgAlphaIdle = 222; aurora.BgAlphaHover = 238;
+            aurora.BorderColor1 = Rgb(94, 234, 212); aurora.BorderColor2 = Rgb(94, 234, 212);
+            aurora.BorderAlphaIdle = 58; aurora.BorderAlphaHover = 92;
+            aurora.Dots = new Color[] { Rgb(52, 211, 153), Rgb(45, 212, 191), Rgb(163, 230, 53), Rgb(125, 211, 252) };
+            aurora.Labels = (Color[])aurora.Dots.Clone();
+            aurora.ValueColor = Rgb(236, 253, 245);
+            aurora.UnitColor = Rgb(132, 196, 186);
+            aurora.DividerRgb = Rgb(94, 234, 212); aurora.DividerAlpha = 34;
+            aurora.DotGlowAlpha = 44;
+            aurora.CloseIdleFillAlpha = 30; aurora.CloseIdleFillRgb = Rgb(255, 255, 255);
+            aurora.CloseIdleBorderAlpha = 56; aurora.CloseIdleBorderRgb = Rgb(167, 243, 208);
+            aurora.CloseIdleCrossRgb = Rgb(226, 252, 242);
+            list.Add(aurora);
+
+            // 4. Cyber Neon (dark violet + cyan-magenta gradient rim)
+            ThemeStyle cyber = new ThemeStyle();
+            cyber.Key = "cyber";
+            cyber.Name = "霓虹赛博";
+            cyber.SubName = "青紫霓虹渐变描边";
+            cyber.BgTopRgb = Rgb(25, 14, 48);
+            cyber.BgBottomRgb = Rgb(11, 7, 25);
+            cyber.BgAlphaIdle = 232; cyber.BgAlphaHover = 244;
+            cyber.BorderColor1 = Rgb(34, 211, 238); cyber.BorderColor2 = Rgb(232, 121, 249);
+            cyber.HasBorderGradient = true;
+            cyber.BorderAlphaIdle = 125; cyber.BorderAlphaHover = 180;
+            cyber.Dots = new Color[] { Rgb(34, 211, 238), Rgb(232, 121, 249), Rgb(250, 204, 21), Rgb(167, 139, 250) };
+            cyber.Labels = (Color[])cyber.Dots.Clone();
+            cyber.ValueColor = Rgb(250, 245, 255);
+            cyber.UnitColor = Rgb(186, 170, 220);
+            cyber.DividerRgb = Rgb(232, 121, 249); cyber.DividerAlpha = 38;
+            cyber.DotGlowAlpha = 52;
+            cyber.CloseIdleFillAlpha = 26; cyber.CloseIdleFillRgb = Rgb(34, 211, 238);
+            cyber.CloseIdleBorderAlpha = 90; cyber.CloseIdleBorderRgb = Rgb(34, 211, 238);
+            cyber.CloseIdleCrossRgb = Rgb(224, 242, 254);
+            list.Add(cyber);
+
+            // 5. Sunset Amber (warm espresso-bronze glass)
+            ThemeStyle amber = new ThemeStyle();
+            amber.Key = "sunset";
+            amber.Name = "落日琥珀";
+            amber.SubName = "暖棕琥珀质感";
+            amber.BgTopRgb = Rgb(52, 32, 22);
+            amber.BgBottomRgb = Rgb(28, 17, 15);
+            amber.BgAlphaIdle = 224; amber.BgAlphaHover = 240;
+            amber.BorderColor1 = Rgb(251, 191, 36); amber.BorderColor2 = Rgb(251, 191, 36);
+            amber.BorderAlphaIdle = 58; amber.BorderAlphaHover = 90;
+            amber.Dots = new Color[] { Rgb(251, 191, 36), Rgb(251, 146, 60), Rgb(251, 113, 133), Rgb(254, 215, 170) };
+            amber.Labels = new Color[] { Rgb(251, 191, 36), Rgb(251, 146, 60), Rgb(251, 113, 133), Rgb(253, 186, 116) };
+            amber.ValueColor = Rgb(255, 247, 237);
+            amber.UnitColor = Rgb(214, 179, 152);
+            amber.DividerRgb = Rgb(251, 191, 36); amber.DividerAlpha = 34;
+            amber.DotGlowAlpha = 44;
+            amber.CloseIdleFillAlpha = 30; amber.CloseIdleFillRgb = Rgb(251, 191, 36);
+            amber.CloseIdleBorderAlpha = 56; amber.CloseIdleBorderRgb = Rgb(251, 191, 36);
+            amber.CloseIdleCrossRgb = Rgb(255, 237, 213);
+            list.Add(amber);
+
+            // 6. Ghost Mono (ultra low-presence monochrome translucent)
+            ThemeStyle mono = new ThemeStyle();
+            mono.Key = "mono";
+            mono.Name = "隐灰极简";
+            mono.SubName = "半透灰阶 · 最低存在感";
+            mono.BgTopRgb = Rgb(30, 31, 34);
+            mono.BgBottomRgb = Rgb(18, 19, 22);
+            mono.BgAlphaIdle = 168; mono.BgAlphaHover = 210;
+            mono.BorderColor1 = Rgb(255, 255, 255); mono.BorderColor2 = Rgb(255, 255, 255);
+            mono.BorderAlphaIdle = 26; mono.BorderAlphaHover = 44;
+            mono.Dots = new Color[] { Rgb(196, 202, 212), Rgb(186, 192, 202), Rgb(206, 212, 222), Rgb(180, 186, 196) };
+            mono.Labels = new Color[] { Rgb(158, 164, 176), Rgb(152, 158, 170), Rgb(162, 168, 180), Rgb(150, 156, 168) };
+            mono.ValueColor = Rgb(238, 240, 244);
+            mono.UnitColor = Rgb(138, 144, 154);
+            mono.DividerRgb = Rgb(255, 255, 255); mono.DividerAlpha = 24;
+            mono.DotGlowAlpha = 18;
+            mono.CloseIdleFillAlpha = 24; mono.CloseIdleFillRgb = Rgb(255, 255, 255);
+            mono.CloseIdleBorderAlpha = 44; mono.CloseIdleBorderRgb = Rgb(255, 255, 255);
+            mono.CloseIdleCrossRgb = Rgb(226, 232, 240);
+            list.Add(mono);
+
+            return list.ToArray();
+        }
+    }
+
+    internal sealed class ThemeMenuColors
+    {
+        public Color BackColor;
+        public Color BorderColor;
+        public Color TextColor;
+        public Color MutedColor;
+        public Color SelectionBack;
+        public Color SelectionBorder;
+        public Color SeparatorColor;
+    }
+
+    internal sealed class PulseMenuRenderer : ToolStripProfessionalRenderer
+    {
+        private readonly ThemeMenuColors _colors;
+
+        public PulseMenuRenderer(ThemeStyle theme) : base(new PulseColorTable(theme))
+        {
+            _colors = BuildMenuColors(theme);
+        }
+
+        public static ThemeMenuColors BuildMenuColors(ThemeStyle theme)
+        {
+            ThemeMenuColors c = new ThemeMenuColors();
+            c.BackColor = theme.BgBottomRgb;
+            c.TextColor = theme.ValueColor;
+            c.MutedColor = theme.UnitColor;
+
+            if (theme.Key == "glacier")
+            {
+                c.BackColor = ThemeStyle.Rgb(248, 250, 253);
+                c.SelectionBack = ThemeStyle.Rgb(232, 238, 247);
+                c.SelectionBorder = ThemeStyle.Rgb(203, 213, 225);
+                c.BorderColor = ThemeStyle.Rgb(203, 213, 225);
+                c.SeparatorColor = ThemeStyle.Rgb(226, 232, 240);
+            }
+            else
+            {
+                Color acc = theme.Dots[0];
+                c.SelectionBack = Blend(c.BackColor, acc, 0.22);
+                c.SelectionBorder = Blend(c.BackColor, acc, 0.45);
+                c.BorderColor = Blend(c.BackColor, acc, 0.35);
+                c.SeparatorColor = Color.FromArgb(50, theme.DividerRgb);
+            }
+            return c;
+        }
+
+        private static Color Blend(Color a, Color b, double t)
+        {
+            int r = (int)Math.Round(a.R + (b.R - a.R) * t);
+            int g = (int)Math.Round(a.G + (b.G - a.G) * t);
+            int bl = (int)Math.Round(a.B + (b.B - a.B) * t);
+            return Color.FromArgb(r, g, bl);
+        }
+
+        protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
+        {
+            using (SolidBrush b = new SolidBrush(_colors.BackColor))
+            {
+                e.Graphics.FillRectangle(b, e.AffectedBounds);
+            }
+        }
+
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+        {
+            using (Pen p = new Pen(_colors.BorderColor, 1f))
+            {
+                Rectangle r = e.AffectedBounds;
+                r.Width -= 1; r.Height -= 1;
+                e.Graphics.DrawRectangle(p, r);
+            }
+        }
+
+        protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+        {
+            Rectangle r = new Rectangle(Point.Empty, e.Item.Size);
+            if (e.Item.Selected && e.Item.Enabled)
+            {
+                using (SolidBrush b = new SolidBrush(_colors.SelectionBack))
+                using (Pen p = new Pen(_colors.SelectionBorder, 1f))
+                {
+                    Rectangle inner = new Rectangle(r.X + 3, r.Y + 2, r.Width - 6, r.Height - 4);
+                    e.Graphics.FillRectangle(b, inner);
+                    e.Graphics.DrawRectangle(p, inner);
+                }
+            }
+            else if (e.Item.Enabled)
+            {
+                using (SolidBrush b = new SolidBrush(_colors.BackColor))
+                {
+                    e.Graphics.FillRectangle(b, r);
+                }
+            }
+
+            ToolStripMenuItem mi = e.Item as ToolStripMenuItem;
+            if (mi != null && mi.Checked && mi.Tag != null)
+            {
+                ThemeStyle cur = null;
+                int idx = (int)mi.Tag;
+                if (idx >= 0)
+                {
+                    ThemeStyle[] all = ThemeStyle.BuildAll();
+                    if (idx < all.Length) cur = all[idx];
+                }
+                Color dotC = cur != null ? cur.Dots[0] : ThemeStyle.Rgb(94, 234, 212);
+                using (SolidBrush db = new SolidBrush(dotC))
+                {
+                    int cy = r.Y + r.Height / 2;
+                    int cx = r.Right - 14;
+                    e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                    e.Graphics.FillEllipse(db, cx - 3, cy - 3, 7, 7);
+                }
+            }
+        }
+
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            e.TextColor = e.Item.Enabled ? _colors.TextColor : _colors.MutedColor;
+            base.OnRenderItemText(e);
+        }
+
+        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+        {
+            using (Pen p = new Pen(_colors.SeparatorColor, 1f))
+            {
+                int y = e.Item.Height / 2;
+                e.Graphics.DrawLine(p, 10, y, e.Item.Width - 10, y);
+            }
+        }
+    }
+
+    internal sealed class PulseColorTable : ProfessionalColorTable
+    {
+        private readonly ThemeMenuColors _c;
+        public PulseColorTable(ThemeStyle theme)
+        {
+            _c = PulseMenuRenderer.BuildMenuColors(theme);
+        }
+        public override Color ToolStripDropDownBackground { get { return _c.BackColor; } }
+        public override Color MenuBorder { get { return _c.BorderColor; } }
+        public override Color MenuItemBorder { get { return _c.SelectionBorder; } }
+        public override Color MenuItemSelected { get { return _c.SelectionBack; } }
+        public override Color MenuItemSelectedGradientBegin { get { return _c.SelectionBack; } }
+        public override Color MenuItemSelectedGradientEnd { get { return _c.SelectionBack; } }
+        public override Color ImageMarginGradientBegin { get { return _c.BackColor; } }
+        public override Color ImageMarginGradientMiddle { get { return _c.BackColor; } }
+        public override Color ImageMarginGradientEnd { get { return _c.BackColor; } }
+    }
+
     public sealed class OverlayForm : Form
     {
         private const int TimerSampleMs = 500;
         private const int TimerHoverMs = 25;
         private const double HoverSpeed = 11.5; // exponential approach per second
+        private const int DefaultThemeIndex = 0;
 
         private readonly CpuMemorySampler _sys = new CpuMemorySampler();
+        private readonly GpuUsageSampler _gpuMon = new GpuUsageSampler();
         private readonly ScreenFpsMonitor _fpsMon = new ScreenFpsMonitor();
         private readonly System.Windows.Forms.Timer _sampleTimer = new System.Windows.Forms.Timer();
         private readonly System.Windows.Forms.Timer _hoverTimer = new System.Windows.Forms.Timer();
+
+        private static readonly ThemeStyle[] Themes = ThemeStyle.BuildAll();
+        private int _themeIndex = DefaultThemeIndex;
+        private ContextMenuStrip _menu;
+        private Font _menuFont;
+        private Font _menuHeaderFont;
+        private readonly List<Image> _menuIcons = new List<Image>();
+        private IntPtr _prevForeground = IntPtr.Zero;
 
         private FontFamily _semiboldFamily;
         private FontFamily _regularFamily;
@@ -550,14 +1133,15 @@ namespace PulseOverlay
         private StringFormat _tightFmt;
 
         private float _scale = 1f;
-        private int _contentW = 420; // natural body width without hover close slot (physical px)
+        private int _contentW = 600; // natural body width without hover close slot (physical px)
         private int _bodyH = 54;
         private int _shadowMargin = 12;
         private double _hoverT = 0.0;
         private bool _hoverTarget = false;
+        private int _wheelAccum = 0;
 
-        private int _cpu = 0, _mem = 0, _fps = 60;
-        private string _cpuText = "0", _memText = "0", _fpsText = "60";
+        private int _cpu = 0, _mem = 0, _gpu = -1, _fps = 60;
+        private string _cpuText = "0", _memText = "0", _gpuText = "--", _fpsText = "60";
 
         private Rectangle _windowRect = Rectangle.Empty; // includes shadow margin
         private Rectangle _bodyRect = Rectangle.Empty;   // capsule visible body
@@ -566,12 +1150,16 @@ namespace PulseOverlay
         // Anchor: screen X of capsule right edge (stays fixed while hover expands leftwards) and top edge
         private int _anchorRight, _anchorTop;
         private bool _posInitialized = false;
-        private float _groupW = 300f; // exact sum of segments + dividers (physical px)
+        private float _groupW = 500f; // exact sum of segments + dividers (physical px)
 
         private bool _dragging = false;
         private bool _pressOnClose = false;
         private Point _dragStartCursor;
         private int _dragStartAnchorRight, _dragStartAnchorTop;
+
+        private float PadX { get { return 12.5f * _scale; } }
+        private float SideGap { get { return 9f * _scale; } }
+        private ThemeStyle CurrentTheme { get { return Themes[_themeIndex]; } }
 
         public OverlayForm()
         {
@@ -593,16 +1181,18 @@ namespace PulseOverlay
             _measureG = Graphics.FromImage(_measureBmp);
 
             InitializeScaleAndFonts();
+            LoadSavedPosition();
             RecomputeMetrics();
+            BuildMenu();
 
             // Prime initial display values with a real short CPU sample interval
-            Thread.Sleep(220);
+            Thread.Sleep(200);
             _cpu = _sys.SampleCpuPercent();
             _mem = _sys.SampleMemoryPercent();
             _fps = (int)Math.Round(_fpsMon.Fps);
+            _gpu = _gpuMon.Utilization;
             SyncTextFields();
             RecomputeMetrics();
-            LoadSavedPosition();
 
             _sampleTimer.Interval = TimerSampleMs;
             _sampleTimer.Tick += OnSampleTick;
@@ -649,7 +1239,6 @@ namespace PulseOverlay
             if (_fontUnit != null) _fontUnit.Dispose();
             if (_fontClose != null) _fontClose.Dispose();
 
-            // Explicit pixel sizes (match 2x DPI mockup: 16 / 25 / 17 / 23 px at scale=2)
             _fontLabel = new Font(_semiboldFamily, 8.0f * _scale, FontStyle.Regular, GraphicsUnit.Pixel);
             _fontValue = new Font(_semiboldFamily, 12.5f * _scale, FontStyle.Regular, GraphicsUnit.Pixel);
             _fontUnit = new Font(_regularFamily, 8.5f * _scale, FontStyle.Regular, GraphicsUnit.Pixel);
@@ -662,13 +1251,20 @@ namespace PulseOverlay
             return sz.Width;
         }
 
+        private float MinValBoxWidth()
+        {
+            // Keep values anchored on a 2-digit box so 1..99 never jitters layout
+            return MeasureW("88", _fontValue);
+        }
+
         private float SegmentWidth(string label, string val, string unit)
         {
             float dotD = 5.0f * _scale;
             float dotGap = 4.2f * _scale;
             float lblValGap = 4.0f * _scale;
-            float w = dotD + dotGap + MeasureW(label, _fontLabel) + lblValGap + MeasureW(val, _fontValue);
-            if (!string.IsNullOrEmpty(unit)) w += 1.0f * _scale + MeasureW(unit, _fontUnit);
+            float valBox = Math.Max(MeasureW(val, _fontValue), MinValBoxWidth());
+            float w = dotD + dotGap + MeasureW(label, _fontLabel) + lblValGap + valBox;
+            if (!string.IsNullOrEmpty(unit)) w += 1.2f * _scale + MeasureW(unit, _fontUnit);
             return w;
         }
 
@@ -681,17 +1277,17 @@ namespace PulseOverlay
 
             float w1 = SegmentWidth("CPU", _cpuText, "%");
             float w2 = SegmentWidth("MEM", _memText, "%");
-            float w3 = SegmentWidth("FPS", _fpsText, "");
-            float padX = 14f * _scale;
-            float sideGap = 10f * _scale;
-            _groupW = w1 + w2 + w3 + 4f * sideGap;
-            _contentW = (int)Math.Ceiling(2f * padX + _groupW);
+            float w3 = SegmentWidth("GPU", _gpuText, "%");
+            float w4 = SegmentWidth("FPS", _fpsText, "");
+            _groupW = w1 + w2 + w3 + w4 + 6f * SideGap; // 3 gaps * (2 * SideGap)
+            _contentW = (int)Math.Ceiling(2f * PadX + _groupW);
         }
 
         private void SyncTextFields()
         {
             _cpuText = _cpu.ToString();
             _memText = _mem.ToString();
+            _gpuText = _gpu < 0 ? "--" : _gpu.ToString();
             _fpsText = _fps.ToString();
         }
 
@@ -699,7 +1295,6 @@ namespace PulseOverlay
         {
             base.OnHandleCreated(e);
             InitializeScaleAndFonts();
-            RecomputeMetrics();
             SyncTextFields();
             RecomputeMetrics();
             if (_posInitialized) ClampAnchorsToVisibleScreen();
@@ -710,6 +1305,7 @@ namespace PulseOverlay
         {
             base.OnShown(e);
             InitializeScaleAndFonts();
+            SyncTextFields();
             RecomputeMetrics();
             PositionAndDraw(true);
             _sampleTimer.Start();
@@ -734,9 +1330,10 @@ namespace PulseOverlay
         {
             int cpu = _sys.SampleCpuPercent();
             int mem = _sys.SampleMemoryPercent();
+            int gpu = _gpuMon.Utilization;
             int fps = Math.Max(0, (int)Math.Round(_fpsMon.Fps));
-            bool changed = cpu != _cpu || mem != _mem || fps != _fps;
-            _cpu = cpu; _mem = mem; _fps = fps;
+            bool changed = cpu != _cpu || mem != _mem || gpu != _gpu || fps != _fps;
+            _cpu = cpu; _mem = mem; _gpu = gpu; _fps = fps;
             if (changed)
             {
                 SyncTextFields();
@@ -760,9 +1357,8 @@ namespace PulseOverlay
 
         private Point GetCloseCenterScreen()
         {
-            float padX = 14f * _scale;
             float gapC = 10f * _scale;
-            float localX = _shadowMargin + padX + _groupW + gapC + _closeRadius;
+            float localX = _shadowMargin + PadX + _groupW + gapC + _closeRadius;
             float localY = _shadowMargin + _bodyH * 0.5f;
             return new Point((int)Math.Round(_windowRect.X + localX), (int)Math.Round(_windowRect.Y + localY));
         }
@@ -782,6 +1378,7 @@ namespace PulseOverlay
             if (!NativeMethods.GetCursorPos(out pt)) return;
             Point sp = new Point(pt.X, pt.Y);
 
+            bool menuOpen = _menu != null && _menu.Visible;
             if (_dragging)
             {
                 _hoverTarget = true;
@@ -795,7 +1392,7 @@ namespace PulseOverlay
             }
 
             bool insideBody = _bodyRect.Contains(sp);
-            _hoverTarget = insideBody;
+            _hoverTarget = insideBody || menuOpen;
 
             double dt = 0.025;
             double diff = (_hoverTarget ? 1.0 : 0.0) - _hoverT;
@@ -829,15 +1426,25 @@ namespace PulseOverlay
                 if (!File.Exists(p)) return;
                 string raw = File.ReadAllText(p).Trim();
                 string[] parts = raw.Split(',');
-                if (parts.Length < 2) return;
-                int r, t;
-                if (int.TryParse(parts[0], out r) && int.TryParse(parts[1], out t))
+                if (parts.Length >= 2)
                 {
-                    _anchorRight = r;
-                    _anchorTop = t;
-                    _posInitialized = true;
-                    ClampAnchorsToVisibleScreen();
+                    int r, t;
+                    if (int.TryParse(parts[0], out r) && int.TryParse(parts[1], out t))
+                    {
+                        _anchorRight = r;
+                        _anchorTop = t;
+                        _posInitialized = true;
+                    }
                 }
+                if (parts.Length >= 3)
+                {
+                    int ti;
+                    if (int.TryParse(parts[2], out ti) && ti >= 0 && ti < Themes.Length)
+                    {
+                        _themeIndex = ti;
+                    }
+                }
+                if (_posInitialized) ClampAnchorsToVisibleScreen();
             }
             catch { }
         }
@@ -847,7 +1454,7 @@ namespace PulseOverlay
             try
             {
                 string p = GetPositionFilePath();
-                File.WriteAllText(p, _anchorRight.ToString() + "," + _anchorTop.ToString());
+                File.WriteAllText(p, _anchorRight.ToString() + "," + _anchorTop.ToString() + "," + _themeIndex.ToString());
             }
             catch { }
         }
@@ -873,6 +1480,218 @@ namespace PulseOverlay
             if (minTop > maxTop) minTop = maxTop = b.Top;
             if (_anchorTop < minTop) _anchorTop = minTop;
             if (_anchorTop > maxTop) _anchorTop = maxTop;
+        }
+
+        private void ResetToDefaultPosition()
+        {
+            _posInitialized = false;
+            PositionAndDraw(true);
+            SavePosition();
+        }
+
+        private void ApplyTheme(int index, bool persist)
+        {
+            if (index < 0 || index >= Themes.Length) return;
+            _themeIndex = index;
+            RebuildMenuTheme();
+            PositionAndDraw(true);
+            if (persist) SavePosition();
+        }
+
+        private void CycleTheme(int direction)
+        {
+            int next = (_themeIndex + direction) % Themes.Length;
+            if (next < 0) next += Themes.Length;
+            ApplyTheme(next, true);
+        }
+
+        private string GetStartupShortcutPath()
+        {
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "Pulse 性能小窗.lnk");
+        }
+
+        private bool IsStartupEnabled()
+        {
+            try { return File.Exists(GetStartupShortcutPath()); }
+            catch { return false; }
+        }
+
+        private void SetStartupEnabled(bool enable)
+        {
+            try
+            {
+                string lnk = GetStartupShortcutPath();
+                if (!enable)
+                {
+                    if (File.Exists(lnk)) File.Delete(lnk);
+                    return;
+                }
+
+                string exePath = Application.ExecutablePath;
+                string workDir = Path.GetDirectoryName(exePath);
+                Type wsType = Type.GetTypeFromProgID("WScript.Shell");
+                if (wsType == null) return;
+                object ws = null, sc = null;
+                try
+                {
+                    ws = Activator.CreateInstance(wsType);
+                    sc = wsType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, ws, new object[] { lnk });
+                    if (sc != null)
+                    {
+                        Type st = sc.GetType();
+                        st.InvokeMember("TargetPath", BindingFlags.SetProperty, null, sc, new object[] { exePath });
+                        st.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, sc, new object[] { workDir });
+                        st.InvokeMember("IconLocation", BindingFlags.SetProperty, null, sc, new object[] { exePath + ",0" });
+                        st.InvokeMember("WindowStyle", BindingFlags.SetProperty, null, sc, new object[] { 1 });
+                        st.InvokeMember("Description", BindingFlags.SetProperty, null, sc, new object[] { "Pulse 性能小窗（开机自启动）" });
+                        st.InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, null);
+                    }
+                }
+                finally
+                {
+                    if (sc != null && Marshal.IsComObject(sc)) Marshal.FinalReleaseComObject(sc);
+                    if (ws != null && Marshal.IsComObject(ws)) Marshal.FinalReleaseComObject(ws);
+                }
+            }
+            catch { }
+        }
+
+        private void BuildMenu()
+        {
+            if (_menu != null)
+            {
+                _menu.Close();
+                _menu.Dispose();
+            }
+            foreach (Image im in _menuIcons) im.Dispose();
+            _menuIcons.Clear();
+
+            if (_menuFont == null) _menuFont = new Font("Microsoft YaHei UI", 9f, FontStyle.Regular, GraphicsUnit.Point);
+            if (_menuHeaderFont == null) _menuHeaderFont = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold, GraphicsUnit.Point);
+
+            _menu = new ContextMenuStrip();
+            _menu.Font = _menuFont;
+            _menu.AutoClose = true;
+            _menu.ShowImageMargin = true;
+            _menu.ShowCheckMargin = false;
+
+            ToolStripMenuItem themeRoot = new ToolStripMenuItem("主题风格");
+            themeRoot.Font = _menuHeaderFont;
+            for (int i = 0; i < Themes.Length; i++)
+            {
+                ThemeStyle t = Themes[i];
+                ToolStripMenuItem mi = new ToolStripMenuItem(t.Name + "  ·  " + t.SubName);
+                mi.Tag = i;
+                mi.Checked = (i == _themeIndex);
+                mi.Image = CreateThemeSwatch(t);
+                int captured = i;
+                mi.Click += delegate { ApplyTheme(captured, true); };
+                themeRoot.DropDownItems.Add(mi);
+            }
+
+            ToolStripMenuItem resetItem = new ToolStripMenuItem("恢复右上角默认位置");
+            resetItem.Click += delegate { ResetToDefaultPosition(); };
+
+            ToolStripMenuItem startupItem = new ToolStripMenuItem("开机自动启动");
+            startupItem.Checked = IsStartupEnabled();
+            startupItem.CheckOnClick = false;
+            startupItem.Click += delegate
+            {
+                bool next = !IsStartupEnabled();
+                SetStartupEnabled(next);
+                startupItem.Checked = IsStartupEnabled();
+            };
+
+            ToolStripMenuItem quitItem = new ToolStripMenuItem("退出小窗");
+            quitItem.Click += delegate { this.Close(); };
+
+            _menu.Items.Add(themeRoot);
+            _menu.Items.Add(resetItem);
+            _menu.Items.Add(startupItem);
+            _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(quitItem);
+
+            _menu.Opening += delegate
+            {
+                foreach (ToolStripItem item in themeRoot.DropDownItems)
+                {
+                    ToolStripMenuItem tmi = item as ToolStripMenuItem;
+                    if (tmi != null && tmi.Tag is int)
+                    {
+                        tmi.Checked = ((int)tmi.Tag == _themeIndex);
+                    }
+                }
+                startupItem.Checked = IsStartupEnabled();
+            };
+
+            _menu.Closed += delegate
+            {
+                // Return foreground focus to the app the user came from (never yank focus if user clicked elsewhere)
+                try
+                {
+                    IntPtr fg = NativeMethods.GetForegroundWindow();
+                    if (_prevForeground != IntPtr.Zero && (fg == IntPtr.Zero || fg == this.Handle))
+                    {
+                        NativeMethods.SetForegroundWindow(_prevForeground);
+                    }
+                }
+                catch { }
+                PositionAndDraw(true);
+            };
+
+            RebuildMenuTheme();
+        }
+
+        private void RebuildMenuTheme()
+        {
+            if (_menu == null) return;
+            ThemeStyle t = CurrentTheme;
+            _menu.Renderer = new PulseMenuRenderer(t);
+            _menu.BackColor = PulseMenuRenderer.BuildMenuColors(t).BackColor;
+            _menu.ForeColor = t.ValueColor;
+            foreach (ToolStripItem item in _menu.Items)
+            {
+                if (item is ToolStripMenuItem)
+                {
+                    ToolStripMenuItem mi = (ToolStripMenuItem)item;
+                    foreach (ToolStripItem sub in mi.DropDownItems)
+                    {
+                        sub.BackColor = _menu.BackColor;
+                        sub.ForeColor = t.ValueColor;
+                    }
+                }
+            }
+        }
+
+        private Image CreateThemeSwatch(ThemeStyle t)
+        {
+            Bitmap bmp = new Bitmap(16, 16, PixelFormat.Format32bppPArgb);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                using (SolidBrush bg = new SolidBrush(t.BgBottomRgb))
+                using (Pen pen = new Pen(t.Dots[0], 1.2f))
+                {
+                    g.FillEllipse(bg, 1, 1, 14, 14);
+                    g.DrawEllipse(pen, 1, 1, 14, 14);
+                }
+                using (SolidBrush dot = new SolidBrush(t.Dots[0]))
+                using (SolidBrush dot2 = new SolidBrush(t.Dots[2]))
+                {
+                    g.FillEllipse(dot, 4, 6, 4, 4);
+                    g.FillEllipse(dot2, 8, 6, 4, 4);
+                }
+            }
+            _menuIcons.Add(bmp);
+            return bmp;
+        }
+
+        private void ShowThemeMenu()
+        {
+            if (_menu == null) BuildMenu();
+            _prevForeground = NativeMethods.GetForegroundWindow();
+            _menu.Show(Cursor.Position);
         }
 
         private void PositionAndDraw(bool force)
@@ -920,6 +1739,7 @@ namespace PulseOverlay
 
         private Bitmap RenderBitmap(int W, int H)
         {
+            ThemeStyle th = CurrentTheme;
             Bitmap bmp = new Bitmap(W, H, PixelFormat.Format32bppPArgb);
             using (Graphics g = Graphics.FromImage(bmp))
             {
@@ -938,7 +1758,7 @@ namespace PulseOverlay
                 for (int i = 7; i >= 1; i--)
                 {
                     float spread = (m - 2f) * (i / 7.0f);
-                    int alpha = 5 + (7 - i) / 3;
+                    int alpha = th.Key == "glacier" ? (8 + (7 - i) / 2) : (5 + (7 - i) / 3);
                     using (GraphicsPath sp = CapsulePath(bodyX - spread, bodyY - spread + 1.2f * _scale, bodyW + spread * 2, bodyH + spread * 2))
                     using (SolidBrush sb = new SolidBrush(Color.FromArgb(alpha, 0, 0, 0)))
                     {
@@ -946,9 +1766,9 @@ namespace PulseOverlay
                     }
                 }
 
-                int bodyAlpha = (int)Math.Round(216 + 20 * _hoverT);
-                Color topCol = Color.FromArgb(bodyAlpha, 29, 33, 46);
-                Color botCol = Color.FromArgb(bodyAlpha, 15, 17, 25);
+                int bodyAlpha = (int)Math.Round(th.BgAlphaIdle + (th.BgAlphaHover - th.BgAlphaIdle) * _hoverT);
+                Color topCol = Color.FromArgb(bodyAlpha, th.BgTopRgb);
+                Color botCol = Color.FromArgb(bodyAlpha, th.BgBottomRgb);
                 using (GraphicsPath bodyPath = CapsulePath(bodyX, bodyY, bodyW, bodyH))
                 {
                     RectangleF gradRect = new RectangleF(bodyX, bodyY, bodyW, bodyH);
@@ -957,29 +1777,40 @@ namespace PulseOverlay
                         g.FillPath(lgb, bodyPath);
                     }
 
-                    int borderA = (int)Math.Round(42 + 20 * _hoverT);
-                    using (Pen pen = new Pen(Color.FromArgb(borderA, 255, 255, 255), Math.Max(1f, 0.9f * _scale)))
+                    int borderA = (int)Math.Round(th.BorderAlphaIdle + (th.BorderAlphaHover - th.BorderAlphaIdle) * _hoverT);
+                    float penW = th.HasBorderGradient ? Math.Max(1.2f, 1.1f * _scale) : Math.Max(1f, 0.9f * _scale);
+                    if (th.HasBorderGradient)
                     {
-                        g.DrawPath(pen, bodyPath);
+                        using (LinearGradientBrush bb = new LinearGradientBrush(
+                            new PointF(bodyX, bodyY), new PointF(bodyX + bodyW, bodyY),
+                            Color.FromArgb(borderA, th.BorderColor1), Color.FromArgb(borderA, th.BorderColor2)))
+                        using (Pen pen = new Pen(bb, penW))
+                        {
+                            g.DrawPath(pen, bodyPath);
+                        }
+                    }
+                    else
+                    {
+                        using (Pen pen = new Pen(Color.FromArgb(borderA, th.BorderColor1), penW))
+                        {
+                            g.DrawPath(pen, bodyPath);
+                        }
                     }
                 }
 
-                Color white = Color.FromArgb(242, 245, 250);
-                Color muted = Color.FromArgb(156, 166, 186);
-                Color mint = Color.FromArgb(94, 234, 212);
-                Color violet = Color.FromArgb(167, 139, 250);
-                Color sky = Color.FromArgb(56, 189, 248);
+                float x = bodyX + PadX;
+                float sideGap = SideGap;
 
-                float x = bodyX + 14f * _scale;
-                float sideGap = 10f * _scale;
-
-                DrawSegment(g, ref x, centerY, "CPU", _cpuText, "%", mint, white, muted);
+                DrawSegment(g, ref x, centerY, "CPU", _cpuText, "%", th.Dots[0], th.Labels[0], th.ValueColor, th.UnitColor);
                 DrawDivider(g, x + sideGap, centerY);
                 x = x + sideGap * 2f;
-                DrawSegment(g, ref x, centerY, "MEM", _memText, "%", violet, white, muted);
+                DrawSegment(g, ref x, centerY, "MEM", _memText, "%", th.Dots[1], th.Labels[1], th.ValueColor, th.UnitColor);
                 DrawDivider(g, x + sideGap, centerY);
                 x = x + sideGap * 2f;
-                DrawSegment(g, ref x, centerY, "FPS", _fpsText, "", sky, white, muted);
+                DrawSegment(g, ref x, centerY, "GPU", _gpuText, "%", th.Dots[2], th.Labels[2], th.ValueColor, th.UnitColor);
+                DrawDivider(g, x + sideGap, centerY);
+                x = x + sideGap * 2f;
+                DrawSegment(g, ref x, centerY, "FPS", _fpsText, "", th.Dots[3], th.Labels[3], th.ValueColor, th.UnitColor);
 
                 // Close button rides rigidly with the segment group so it never overlaps text
                 if (_hoverT > 0.01)
@@ -997,10 +1828,10 @@ namespace PulseOverlay
 
                     Color circleFill = hoverOverBtn
                         ? Color.FromArgb((int)(fadeA * 0.92), 239, 68, 68)
-                        : Color.FromArgb((int)(fadeA * 0.13), 255, 255, 255);
+                        : Color.FromArgb(ScaleAlpha(th.CloseIdleFillAlpha, fadeA), th.CloseIdleFillRgb);
                     Color circleBorder = hoverOverBtn
                         ? Color.FromArgb((int)(fadeA * 0.95), 248, 113, 113)
-                        : Color.FromArgb((int)(fadeA * 0.24), 255, 255, 255);
+                        : Color.FromArgb(ScaleAlpha(th.CloseIdleBorderAlpha, fadeA), th.CloseIdleBorderRgb);
 
                     using (SolidBrush cb = new SolidBrush(circleFill))
                     using (Pen cp = new Pen(circleBorder, Math.Max(1f, 0.8f * _scale)))
@@ -1011,7 +1842,7 @@ namespace PulseOverlay
 
                     Color crossCol = hoverOverBtn
                         ? Color.FromArgb(fadeA, 255, 255, 255)
-                        : Color.FromArgb(fadeA, 226, 232, 240);
+                        : Color.FromArgb(fadeA, th.CloseIdleCrossRgb);
                     using (SolidBrush xb = new SolidBrush(crossCol))
                     using (StringFormat cf = new StringFormat(StringFormat.GenericTypographic))
                     {
@@ -1025,19 +1856,26 @@ namespace PulseOverlay
             return bmp;
         }
 
-        private void DrawSegment(Graphics g, ref float x, float centerY, string label, string val, string unit, Color accent, Color white, Color muted)
+        private static int ScaleAlpha(int baseAlpha, int fadeA)
         {
+            int a = baseAlpha * fadeA / 255;
+            return Math.Min(255, Math.Max(0, a));
+        }
+
+        private void DrawSegment(Graphics g, ref float x, float centerY, string label, string val, string unit, Color dotCol, Color labelCol, Color valCol, Color unitCol)
+        {
+            ThemeStyle th = CurrentTheme;
             float dotR = 2.5f * _scale;
             float dotD = dotR * 2f;
             float cy = centerY;
 
             // subtle glow halo + solid dot
-            using (SolidBrush glow = new SolidBrush(Color.FromArgb(42, accent)))
+            using (SolidBrush glow = new SolidBrush(Color.FromArgb(th.DotGlowAlpha, dotCol)))
             {
                 float gr = dotR * 2.1f;
                 g.FillEllipse(glow, x + dotR - gr, cy - gr, gr * 2, gr * 2);
             }
-            using (SolidBrush db = new SolidBrush(accent))
+            using (SolidBrush db = new SolidBrush(dotCol))
             {
                 g.FillEllipse(db, x, cy - dotR, dotD, dotD);
             }
@@ -1045,33 +1883,37 @@ namespace PulseOverlay
 
             SizeF lblSz = _measureG.MeasureString(label, _fontLabel, new PointF(0, 0), _tightFmt);
             SizeF valSz = _measureG.MeasureString(val, _fontValue, new PointF(0, 0), _tightFmt);
+            float valBoxW = Math.Max(valSz.Width, MinValBoxWidth());
 
             float lblY = cy - lblSz.Height * 0.5f + 0.6f * _scale;
             float valY = cy - valSz.Height * 0.5f;
 
-            using (SolidBrush lb = new SolidBrush(accent))
-            using (SolidBrush vb = new SolidBrush(white))
-            using (SolidBrush ub = new SolidBrush(muted))
+            using (SolidBrush lb = new SolidBrush(labelCol))
+            using (SolidBrush vb = new SolidBrush(valCol))
+            using (SolidBrush ub = new SolidBrush(unitCol))
             {
                 g.DrawString(label, _fontLabel, lb, x, lblY, _tightFmt);
                 x += lblSz.Width + 4.0f * _scale;
 
-                g.DrawString(val, _fontValue, vb, x, valY, _tightFmt);
-                x += valSz.Width;
+                // Center value inside fixed minimum 2-digit box to eliminate jitter
+                float valDrawX = x + (valBoxW - valSz.Width) * 0.5f;
+                g.DrawString(val, _fontValue, vb, valDrawX, valY, _tightFmt);
+                x += valBoxW;
                 if (!string.IsNullOrEmpty(unit))
                 {
                     SizeF uSz = _measureG.MeasureString(unit, _fontUnit, new PointF(0, 0), _tightFmt);
                     float unitY = cy - uSz.Height * 0.5f + 1.4f * _scale;
-                    g.DrawString(unit, _fontUnit, ub, x + 1.0f * _scale, unitY, _tightFmt);
-                    x += 1.0f * _scale + uSz.Width;
+                    g.DrawString(unit, _fontUnit, ub, x + 1.2f * _scale, unitY, _tightFmt);
+                    x += 1.2f * _scale + uSz.Width;
                 }
             }
         }
 
         private void DrawDivider(Graphics g, float x, float centerY)
         {
+            ThemeStyle th = CurrentTheme;
             float half = 4.5f * _scale;
-            using (Pen p = new Pen(Color.FromArgb(34, 255, 255, 255), Math.Max(1f, 0.75f * _scale)))
+            using (Pen p = new Pen(Color.FromArgb(th.DividerAlpha, th.DividerRgb), Math.Max(1f, 0.75f * _scale)))
             {
                 g.DrawLine(p, x, centerY - half, x, centerY + half);
             }
@@ -1106,6 +1948,40 @@ namespace PulseOverlay
                     m.Result = (IntPtr)NativeMethods.HTTRANSPARENT;
                 }
                 return;
+            }
+            if (m.Msg == NativeMethods.WM_MOUSEWHEEL)
+            {
+                Point sp = Cursor.Position;
+                if (_bodyRect.Contains(sp) || IsInsideClose(sp))
+                {
+                    int delta = (short)((m.WParam.ToInt64() >> 16) & 0xFFFF);
+                    _wheelAccum += delta;
+                    while (_wheelAccum >= 120)
+                    {
+                        _wheelAccum -= 120;
+                        CycleTheme(1);
+                    }
+                    while (_wheelAccum <= -120)
+                    {
+                        _wheelAccum += 120;
+                        CycleTheme(-1);
+                    }
+                    m.Result = IntPtr.Zero;
+                    return;
+                }
+            }
+            if (m.Msg == NativeMethods.WM_RBUTTONUP)
+            {
+                Point sp = Cursor.Position;
+                if (_bodyRect.Contains(sp))
+                {
+                    _dragging = false;
+                    _pressOnClose = false;
+                    NativeMethods.ReleaseCapture();
+                    ShowThemeMenu();
+                    m.Result = IntPtr.Zero;
+                    return;
+                }
             }
             if (m.Msg == NativeMethods.WM_LBUTTONDOWN)
             {
@@ -1187,6 +2063,7 @@ namespace PulseOverlay
             if (m.Msg == NativeMethods.WM_DPICHANGED || m.Msg == NativeMethods.WM_DISPLAYCHANGE)
             {
                 InitializeScaleAndFonts();
+                SyncTextFields();
                 RecomputeMetrics();
                 if (_posInitialized) ClampAnchorsToVisibleScreen();
                 if (this.IsHandleCreated)
@@ -1205,7 +2082,13 @@ namespace PulseOverlay
                 _hoverTimer.Stop();
                 _sampleTimer.Dispose();
                 _hoverTimer.Dispose();
+                if (_menu != null) _menu.Dispose();
+                foreach (Image im in _menuIcons) im.Dispose();
+                _menuIcons.Clear();
+                if (_menuFont != null) _menuFont.Dispose();
+                if (_menuHeaderFont != null) _menuHeaderFont.Dispose();
                 _fpsMon.Dispose();
+                _gpuMon.Dispose();
                 if (_fontLabel != null) _fontLabel.Dispose();
                 if (_fontValue != null) _fontValue.Dispose();
                 if (_fontUnit != null) _fontUnit.Dispose();
