@@ -1,0 +1,18 @@
+# 编译输出
+dist/
+bin/
+obj/
+*.exe
+*.pdb
+
+# 运行期生成的个人位置记录
+position.ini
+
+# 系统与编辑器临时文件
+Thumbs.db
+Desktop.ini
+.vs/
+.vscode/
+.idea/
+__pycache__/
+*.pyc
